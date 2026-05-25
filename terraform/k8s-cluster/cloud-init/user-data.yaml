@@ -1,0 +1,25 @@
+#cloud-config
+
+hostname: ${hostname}
+fqdn: ${hostname}.k8s.local
+
+users:
+  - name: ubuntu
+    sudo: ALL=(ALL) NOPASSWD:ALL
+    shell: /bin/bash
+    ssh_authorized_keys:
+      - ${ssh_public_key}
+
+growfirst: true
+resize_rootfs: true
+
+packages:
+  - curl
+  - wget
+  - git
+  - apt-transport-https
+  - ca-certificates
+
+runcmd:
+  - swapoff -a
+  - sed -i '/swap/d' /etc/fstab

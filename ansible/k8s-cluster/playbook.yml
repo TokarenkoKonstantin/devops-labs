@@ -1,0 +1,33 @@
+---
+- name: Download GPG keys on controller
+  hosts: localhost
+  become: false
+  tasks:
+    - name: Create temp dir for GPG keys
+      file:
+        path: /tmp/k8s-gpg-keys
+        state: directory
+
+    - name: Download K8s GPG key on controller
+      shell: |
+        curl -fsSL -k --max-time 30 https://pkgs.k8s.io/core:/stable:/v1.31/deb/Release.key | gpg --dearmor > /tmp/k8s-gpg-keys/kubernetes.gpg
+      args:
+        creates: /tmp/k8s-gpg-keys/kubernetes.gpg
+
+- name: Common setup for all nodes
+  hosts: all
+  become: true
+  roles:
+    - common
+
+- name: Initialize Kubernetes master
+  hosts: master
+  become: true
+  roles:
+    - master
+
+- name: Join workers to cluster
+  hosts: workers
+  become: true
+  roles:
+    - worker

@@ -1,0 +1,191 @@
+---
+- name: Set MTU to 1200 on ens3
+  command: ip link set dev ens3 mtu 1200
+  changed_when: false
+
+- name: Persist MTU via networkd
+  copy:
+    dest: /etc/systemd/network/10-mtu.link
+    content: |
+      [Match]
+      Name=ens3
+      [Link]
+      MTUBytes=1200
+
+- name: Load kernel modules
+  modprobe:
+    name: "{{ item }}"
+    state: present
+  loop:
+    - overlay
+    - br_netfilter
+
+- name: Persist kernel modules
+  copy:
+    dest: /etc/modules-load.d/k8s.conf
+    content: |
+      overlay
+      br_netfilter
+
+- name: Set sysctl params for Kubernetes
+  sysctl:
+    name: "{{ item.key }}"
+    value: "{{ item.value }}"
+    sysctl_set: true
+    reload: true
+  loop:
+    - { key: net.bridge.bridge-nf-call-iptables,  value: "1" }
+    - { key: net.bridge.bridge-nf-call-ip6tables, value: "1" }
+    - { key: net.ipv4.ip_forward,                 value: "1" }
+
+- name: Clean old Docker apt sources
+  shell: |
+    find /etc/apt/sources.list.d/ -name "*.list" -exec grep -l "download.docker.com" {} \; | xargs rm -f 2>/dev/null || true
+  changed_when: false
+
+- name: Clean old K8s apt sources and keys
+  shell: |
+    find /etc/apt/sources.list.d/ -name "*.list" -exec grep -l "pkgs.k8s.io" {} \; | xargs rm -f 2>/dev/null || true
+    rm -f /etc/apt/keyrings/kubernetes-apt-keyring.gpg
+  changed_when: false
+
+- name: Install dependencies, conntrack and containerd
+  apt:
+    name:
+      - apt-transport-https
+      - ca-certificates
+      - curl
+      - gnupg
+      - conntrack
+      - containerd
+    state: present
+    update_cache: true
+
+- name: Create containerd config dir
+  file:
+    path: /etc/containerd
+    state: directory
+
+- name: Configure containerd (always regenerate)
+  shell: containerd config default > /etc/containerd/config.toml
+
+- name: Enable SystemdCgroup in containerd
+  replace:
+    path: /etc/containerd/config.toml
+    regexp: 'SystemdCgroup = false'
+    replace: 'SystemdCgroup = true'
+
+- name: Enable CRI plugin in containerd
+  replace:
+    path: /etc/containerd/config.toml
+    regexp: 'disabled_plugins = \["cri"\]'
+    replace: 'disabled_plugins = []'
+
+- name: Enable certs.d registry config
+  replace:
+    path: /etc/containerd/config.toml
+    regexp: 'config_path = ""'
+    replace: 'config_path = "/etc/containerd/certs.d"'
+
+- name: Set sandbox image to Alibaba mirror
+  replace:
+    path: /etc/containerd/config.toml
+    regexp: 'sandbox_image = ".*"'
+    replace: 'sandbox_image = "registry.aliyuncs.com/google_containers/pause:3.10"'
+
+- name: Create certs.d directories
+  file:
+    path: "{{ item }}"
+    state: directory
+    mode: '0755'
+  loop:
+    - /etc/containerd/certs.d/registry.k8s.io
+    - /etc/containerd/certs.d/registry.aliyuncs.com
+    - /etc/containerd/certs.d/registry-1.docker.io
+    - /etc/containerd/certs.d/ghcr.io
+
+- name: Skip TLS for registry.k8s.io
+  copy:
+    dest: /etc/containerd/certs.d/registry.k8s.io/hosts.toml
+    content: |
+      server = "https://registry.k8s.io"
+
+      [host."https://registry.k8s.io"]
+        capabilities = ["pull", "resolve"]
+        skip_verify = true
+
+- name: Skip TLS for registry.aliyuncs.com
+  copy:
+    dest: /etc/containerd/certs.d/registry.aliyuncs.com/hosts.toml
+    content: |
+      server = "https://registry.aliyuncs.com"
+
+      [host."https://registry.aliyuncs.com"]
+        capabilities = ["pull", "resolve"]
+        skip_verify = true
+
+- name: Skip TLS for registry-1.docker.io (Docker Hub)
+  copy:
+    dest: /etc/containerd/certs.d/registry-1.docker.io/hosts.toml
+    content: |
+      server = "https://registry-1.docker.io"
+
+      [host."https://registry-1.docker.io"]
+        capabilities = ["pull", "resolve"]
+        skip_verify = true
+
+- name: Skip TLS for ghcr.io
+  copy:
+    dest: /etc/containerd/certs.d/ghcr.io/hosts.toml
+    content: |
+      server = "https://ghcr.io"
+
+      [host."https://ghcr.io"]
+        capabilities = ["pull", "resolve"]
+        skip_verify = true
+
+- name: Restart and enable containerd
+  systemd:
+    name: containerd
+    state: restarted
+    enabled: true
+
+- name: Create apt keyrings directory
+  file:
+    path: /etc/apt/keyrings
+    state: directory
+    mode: '0755'
+
+- name: Copy K8s GPG key from controller
+  copy:
+    src: /tmp/k8s-gpg-keys/kubernetes.gpg
+    dest: /etc/apt/keyrings/kubernetes-apt-keyring.gpg
+    mode: '0644'
+
+- name: Add Kubernetes repo
+  copy:
+    dest: /etc/apt/sources.list.d/kubernetes.list
+    content: "deb [signed-by=/etc/apt/keyrings/kubernetes-apt-keyring.gpg] https://pkgs.k8s.io/core:/stable:/v1.31/deb/ /\n"
+
+- name: Install kubeadm kubelet kubectl
+  apt:
+    name:
+      - kubelet=1.31.*
+      - kubeadm=1.31.*
+      - kubectl=1.31.*
+    state: present
+    update_cache: true
+
+- name: Hold Kubernetes packages (no auto-update)
+  dpkg_selections:
+    name: "{{ item }}"
+    selection: hold
+  loop:
+    - kubelet
+    - kubeadm
+    - kubectl
+
+- name: Enable kubelet
+  systemd:
+    name: kubelet
+    enabled: true
